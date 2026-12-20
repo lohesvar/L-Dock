@@ -1,22 +1,50 @@
 
-import csv
+import argparse
 import logging
 import os
 import sys
 import ctypes
 import subprocess
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+import time
 
 from PySide6.QtCore import (
     Qt, QSize, QRect, QRectF, QTimer, QPropertyAnimation,
-    QEasingCurve, QPoint, QFileInfo
+    QEasingCurve, QPoint, QFileInfo, QVariantAnimation
 )
 from PySide6.QtGui import (
-    QCursor, QPainter, QColor, QPen, QFont, QPainterPath
+    QCursor, QPainter, QColor, QPen, QFont, QPainterPath,
+    QPixmap, QIcon
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QHBoxLayout, QLabel,
     QToolButton, QFileIconProvider, QStyle
+)
+
+from l_dock_core import (
+    APP_SEARCH_NAMES,
+    IST,
+    PROCESS_NAMES,
+    build_startup_launch,
+    find_shortcut as core_find_shortcut,
+    format_ist_clock,
+    parse_battery_status,
+    query_running_processes,
+    startup_shortcut_path,
+)
+from app_windows import enumerate_application_windows, activate_window
+from dock_config import load_dock_config, save_dock_config
+from popup_windows import (
+    StartLauncher,
+    AppManagerPopup,
+    WiFiPopup,
+    BluetoothPopup,
+)
+from interactive_windows import INTERACTIVE_WINDOWS
+from glass_design import (
+    GEOMETRY,
+    SURFACE,
+    CONTROL_STYLESHEET,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,13 +69,31 @@ STARTUP_FOLDER = os.path.join(
     "Programs", "Startup"
 )
 
-DOCK_WIDTH = 330
+DOCK_WIDTH = 374
 DOCK_HEIGHT = 62
 
-PANEL_WIDTH = 390
+PANEL_WIDTH = 430
 PANEL_HEIGHT = 52
 
-IST = timezone(timedelta(hours=5, minutes=30))
+def get_cursor_screen():
+    cursor = QCursor.pos()
+    screen = QApplication.screenAt(cursor)
+    return screen or QApplication.primaryScreen()
+
+
+def create_windows_icon():
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(235, 240, 255))
+    painter.drawRect(3, 4, 11, 10)
+    painter.drawRect(17, 4, 12, 10)
+    painter.drawRect(3, 17, 11, 11)
+    painter.drawRect(17, 17, 12, 11)
+    painter.end()
+    return QIcon(pixmap)
 
 
 # ---------------------------------------------------------
@@ -64,51 +110,13 @@ APP_SEARCH_NAMES = {
 
 def find_shortcut(app_name):
     """Search Windows Start Menu folders for an app shortcut."""
-
-    search_roots = [
+    search_roots = (
         USER_START_MENU,
         COMMON_START_MENU,
         os.path.join(os.path.expanduser("~"), "Desktop"),
         os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop"),
-    ]
-
-    keywords = APP_SEARCH_NAMES.get(app_name, [app_name.lower()])
-
-    matches = []
-
-    for root in search_roots:
-        if not os.path.isdir(root):
-            continue
-
-        for current, _, files in os.walk(root):
-            for filename in files:
-                if not filename.lower().endswith(".lnk"):
-                    continue
-
-                full_path = os.path.join(current, filename)
-                searchable = (
-                    filename.lower() + " " + current.lower()
-                )
-
-                if any(keyword in searchable for keyword in keywords):
-                    matches.append(full_path)
-
-    if not matches:
-        return None
-
-    exact_matches = [
-        match for match in matches
-        if os.path.splitext(os.path.basename(match))[0].casefold()
-        == app_name.casefold()
-    ]
-    if exact_matches:
-        return sorted(exact_matches, key=str.casefold)[0]
-
-    regular_matches = [
-        match for match in matches
-        if "safe mode" not in os.path.basename(match).casefold()
-    ]
-    return sorted(regular_matches or matches, key=str.casefold)[0]
+    )
+    return core_find_shortcut(app_name, search_roots)
 
 
 def find_executable(candidates):
@@ -123,7 +131,11 @@ def get_app_path(app_name):
         return r"C:\Windows\explorer.exe"
 
     if app_name == "Windows Settings":
-        return "settings"
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        systemsettings = os.path.join(
+            windir, "System32", "SystemSettings.exe"
+        )
+        return systemsettings if os.path.isfile(systemsettings) else None
 
     shortcut = find_shortcut(app_name)
     if shortcut:
@@ -220,15 +232,22 @@ def enable_acrylic(window):
 
 def animate_window(window, target_geometry, showing):
     if hasattr(window, "_animation") and window._animation:
-        if window._animation.state() == QPropertyAnimation.Running:
-            window._animation.stop()
+        previous = window._animation
+        try:
+            previous.finished.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        if previous.state() == QPropertyAnimation.Running:
+            previous.stop()
 
     if showing:
         window.show()
         window.raise_()
 
     animation = QPropertyAnimation(window, b"geometry")
-    animation.setDuration(220)
+    animation.setDuration(
+        160 if showing else 140
+    )
     animation.setEasingCurve(QEasingCurve.OutCubic)
     animation.setStartValue(window.geometry())
     animation.setEndValue(target_geometry)
@@ -252,10 +271,11 @@ class DockButton(QToolButton):
         super().__init__()
 
         self.app_name = name
-        self.normal_size = 30
-        self.current_size = 30
-        self.max_size = 38
+        self.normal_size = GEOMETRY["icon_standard"]
+        self.current_size = GEOMETRY["icon_standard"]
+        self.max_size = GEOMETRY["icon_magnified"]
         self.running = False
+        self._magnification_animation = None
 
         self.setFixedSize(44, 48)
         self.setCursor(Qt.PointingHandCursor)
@@ -266,11 +286,15 @@ class DockButton(QToolButton):
         self.setStyleSheet("""
             QToolButton {
                 background: transparent;
-                border: none;
+                border: 1px solid transparent;
                 border-radius: 11px;
             }
             QToolButton:hover {
-                background: rgba(255,255,255,24);
+                background: rgba(70,166,255,34);
+                border: 1px solid rgba(70,166,255,72);
+            }
+            QToolButton:pressed {
+                background: rgba(70,166,255,62);
             }
         """)
 
@@ -282,9 +306,29 @@ class DockButton(QToolButton):
                 (self.max_size - self.normal_size)
                 * max(0, 1 - distance / 75)
             )
+        if size == self.current_size:
+            return
 
-        self.current_size = size
-        self.setIconSize(QSize(size, size))
+        if self._magnification_animation is not None:
+            self._magnification_animation.stop()
+
+        animation = QVariantAnimation(self)
+        animation.setDuration(100)
+        animation.setEasingCurve(QEasingCurve.OutCubic)
+        animation.setStartValue(self.current_size)
+        animation.setEndValue(size)
+        animation.valueChanged.connect(
+            lambda value: self.setIconSize(
+                QSize(int(value), int(value))
+            )
+        )
+
+        def update_current():
+            self.current_size = size
+
+        animation.finished.connect(update_current)
+        self._magnification_animation = animation
+        animation.start()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -322,45 +366,16 @@ class Dock(QWidget):
 
         self.buttons = []
         self.app_paths = {}
+        self._launch_times = {}
+        self.config = load_dock_config()
+        self.start_launcher = None
 
         self.setMouseTracking(True)
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 10, 5)
-        layout.setSpacing(4)
-
-        apps = [
-            "Comet",
-            "Visual Studio Code",
-            "File Explorer",
-            "Windows Settings",
-            "LibreOffice",
-            "Antigravity",
-        ]
-
-        provider = QFileIconProvider()
-
-        for app_name in apps:
-            path = get_app_path(app_name)
-            self.app_paths[app_name] = path
-
-            if path and path.lower().endswith(".lnk"):
-                icon = provider.icon(QFileInfo(path))
-            elif path and os.path.exists(path):
-                icon = provider.icon(QFileInfo(path))
-            else:
-                icon = self.style().standardIcon(
-                    QStyle.SP_ComputerIcon
-                )
-
-            button = DockButton(
-                app_name,
-                icon,
-                lambda _checked=False, n=app_name: self.launch_app(n)
-            )
-
-            self.buttons.append(button)
-            layout.addWidget(button)
+        self.layout = QHBoxLayout(self)
+        self.layout.setContentsMargins(8, 5, 8, 5)
+        self.layout.setSpacing(3)
+        self.rebuild_dock()
 
         self.place_at_bottom()
         self.hide()
@@ -369,13 +384,70 @@ class Dock(QWidget):
         self.running_timer.timeout.connect(self.update_running_apps)
         self.running_timer.start(4000)
 
+    def rebuild_dock(self):
+        for button in self.buttons:
+            self.layout.removeWidget(button)
+            button.deleteLater()
+        self.buttons = []
+        self.app_paths = {}
+
+        provider = QFileIconProvider()
+
+        apps = self.config.get("apps", [])
+        for entry in apps:
+            if isinstance(entry, str):
+                app_name = entry
+                path = get_app_path(app_name)
+            else:
+                app_name = entry["name"]
+                path = entry["launch"]
+                if not os.path.isfile(path):
+                    path = get_app_path(app_name)
+            self.app_paths[app_name] = path
+            if path and os.path.isfile(path):
+                icon = provider.icon(QFileInfo(path))
+            else:
+                icon = self.style().standardIcon(QStyle.SP_ComputerIcon)
+            button = DockButton(
+                app_name,
+                icon,
+                lambda _checked=False, n=app_name: self.launch_app(n),
+            )
+            self.buttons.append(button)
+            self.layout.addWidget(button)
+
+        start_button = DockButton(
+            "Windows Start",
+            create_windows_icon(),
+            lambda _checked=False: self.open_start_launcher(),
+        )
+        start_button.setToolTip("Windows Start")
+        self.layout.addWidget(start_button)
+        self.buttons.append(start_button)
+
+    def open_start_launcher(self):
+        start_button = next(
+            (
+                button for button in self.buttons
+                if button.app_name == "Windows Start"
+            ),
+            None,
+        )
+        if start_button is None:
+            start_button = self
+        if self.start_launcher is not None:
+            self.start_launcher.reopen_near(start_button)
+            return
+        self.start_launcher = StartLauncher()
+        self.start_launcher.place_near(start_button)
+
     def place_at_bottom(self):
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + (screen.width() - self.width()) // 2
-        y = screen.y() + screen.height() - self.height() - 12
+        geometry = screen.availableGeometry()
+        x = geometry.x() + (geometry.width() - self.width()) // 2
+        y = geometry.y() + geometry.height() - self.height() - 12
         self.move(x, y)
 
     def show_dock(self):
@@ -387,12 +459,12 @@ class Dock(QWidget):
         ):
             return
 
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + (screen.width() - self.width()) // 2
-        y = screen.y() + screen.height() - self.height() - 12
+        geometry = screen.availableGeometry()
+        x = geometry.x() + (geometry.width() - self.width()) // 2
+        y = geometry.y() + geometry.height() - self.height() - 12
 
         target = QRect(x, y, self.width(), self.height())
         start = QRect(x, y + 18, self.width(), self.height())
@@ -414,12 +486,12 @@ class Dock(QWidget):
         ):
             return
 
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + (screen.width() - self.width()) // 2
-        y = screen.y() + screen.height() - self.height() + 8
+        geometry = screen.availableGeometry()
+        x = geometry.x() + (geometry.width() - self.width()) // 2
+        y = geometry.y() + geometry.height() - self.height() + 8
 
         target = QRect(x, y, self.width(), self.height())
         animate_window(self, target, False)
@@ -430,14 +502,15 @@ class Dock(QWidget):
 
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 35), 1))
-        painter.setBrush(QColor(27, 29, 36, 185))
-        painter.drawRoundedRect(rect, 19, 19)
-
-        painter.setPen(QPen(QColor(255, 255, 255, 22), 1))
-        painter.drawLine(
-            20, 3, self.width() - 20, 3
+        painter.setPen(SURFACE["border"])
+        painter.setBrush(SURFACE["background"])
+        painter.drawRoundedRect(
+            rect,
+            GEOMETRY["radius_major"],
+            GEOMETRY["radius_major"],
         )
+        painter.setPen(SURFACE["inner_highlight"])
+        painter.drawLine(20, 3, self.width() - 20, 3)
 
         painter.end()
 
@@ -463,62 +536,54 @@ class Dock(QWidget):
 
     def launch_app(self, app_name):
         path = self.app_paths.get(app_name)
+        now = time.monotonic()
+        if now - self._launch_times.get(app_name, 0) < 1.0:
+            return
+        self._launch_times[app_name] = now
+
+        names = PROCESS_NAMES.get(app_name)
+        if names is None and path:
+            basename = os.path.splitext(os.path.basename(path))[0].casefold()
+            names = {basename + ".exe"}
+        if app_name == "File Explorer":
+            names = {"explorer.exe"}
+
+        if names:
+            windows = enumerate_application_windows(names)
+            if windows:
+                activate_window(windows[0][0])
+                return
 
         try:
             if app_name == "Windows Settings":
-                subprocess.Popen(
-                    ["explorer.exe", "ms-settings:"]
-                )
+                os.startfile("ms-settings:")
             elif path and os.path.exists(path):
                 os.startfile(path)
             elif app_name == "File Explorer":
                 os.startfile("explorer.exe")
             else:
-                print(f"Could not find {app_name}.")
+                logger.warning("Could not find an executable or shortcut for %s.", app_name)
         except OSError as error:
             logger.error("Could not launch %s: %s", app_name, error)
 
     def update_running_apps(self):
         try:
-            result = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                creationflags=getattr(
-                    subprocess, "CREATE_NO_WINDOW", 0
-                ),
-                timeout=3
-            )
-
-            if result.returncode != 0:
-                raise subprocess.SubprocessError(
-                    result.stderr.strip()
-                    or f"tasklist exited with code {result.returncode}"
-                )
-
-            running_processes = {
-                row[0].casefold()
-                for row in csv.reader(result.stdout.splitlines())
-                if row
-            }
-
-            process_names = {
-                "Comet": {"comet.exe"},
-                "Visual Studio Code": {"code.exe"},
-                "File Explorer": {"explorer.exe"},
-                "Windows Settings": {"systemsettings.exe"},
-                "LibreOffice": {"soffice.exe"},
-                "Antigravity": {"antigravity.exe"},
-            }
-
             for button in self.buttons:
-                names = process_names.get(button.app_name, set())
-                button.running = not names.isdisjoint(running_processes)
+                if button.app_name in ("Windows Start", "File Explorer"):
+                    button.running = False
+                else:
+                    names = PROCESS_NAMES.get(button.app_name)
+                    if names is None:
+                        path = self.app_paths.get(button.app_name)
+                        if path:
+                            stem = os.path.splitext(os.path.basename(path))[0]
+                            names = {stem + ".exe"}
+                    button.running = bool(
+                        names and enumerate_application_windows(names)
+                    )
                 button.update()
-
-        except (OSError, subprocess.SubprocessError) as error:
-            logger.warning("Running applications could not be checked: %s", error)
-            self.running_timer.stop()
+        except (AttributeError, OSError) as error:
+            logger.warning("Running application windows could not be checked: %s", error)
 
 
 # ---------------------------------------------------------
@@ -595,6 +660,13 @@ class SystemButton(QWidget):
             painter.drawEllipse(6, 8, 16, 16)
             painter.setBrush(QColor(45, 47, 55))
             painter.drawEllipse(11, 13, 6, 6)
+        elif self.icon_type == "plus":
+            painter.setPen(
+                QPen(QColor(245, 245, 250), 2,
+                     Qt.SolidLine, Qt.RoundCap)
+            )
+            painter.drawLine(14, 8, 14, 24)
+            painter.drawLine(6, 16, 22, 16)
 
         painter.end()
 
@@ -637,13 +709,11 @@ class BatteryGauge(QWidget):
             )
 
             if result:
-                percent = int(status.BatteryLifePercent)
-
-                self.percentage = (
-                    percent if percent <= 100 else None
+                self.percentage, self.charging = parse_battery_status(
+                    status.ACLineStatus,
+                    status.BatteryFlag,
+                    status.BatteryLifePercent,
                 )
-
-                self.charging = bool(status.BatteryFlag & 8)
             else:
                 self.percentage = None
                 self.charging = False
@@ -737,8 +807,12 @@ class BatteryGauge(QWidget):
 
 class SystemPanel(QWidget):
 
-    def __init__(self):
+    def __init__(self, dock=None):
         super().__init__()
+        self.dock = dock
+        self.wifi_popup = None
+        self.bluetooth_popup = None
+        self.app_manager = None
 
         self.setWindowFlags(
             Qt.FramelessWindowHint |
@@ -755,13 +829,15 @@ class SystemPanel(QWidget):
 
         self.wifi = SystemButton(
             "wifi",
-            lambda: self.open_settings("ms-settings:network-wifi")
+            self.open_wifi
         )
+        self.wifi.setToolTip("Wi-Fi")
 
         self.bluetooth = SystemButton(
             "bluetooth",
-            lambda: self.open_settings("ms-settings:bluetooth")
+            self.open_bluetooth
         )
+        self.bluetooth.setToolTip("Bluetooth")
 
         self.clock = QLabel()
         self.clock.setAlignment(Qt.AlignCenter)
@@ -777,10 +853,17 @@ class SystemPanel(QWidget):
 
         self.battery = BatteryGauge()
 
+        self.plus = SystemButton(
+            "plus",
+            self.open_app_manager,
+        )
+        self.plus.setToolTip("Customize dock applications")
+
         self.settings = SystemButton(
             "settings",
             lambda: self.open_settings("ms-settings:")
         )
+        self.settings.setToolTip("Windows Settings")
 
         layout.addWidget(self.wifi)
         layout.addWidget(self.bluetooth)
@@ -788,29 +871,27 @@ class SystemPanel(QWidget):
         layout.addWidget(self.clock, 1)
         layout.addSpacing(4)
         layout.addWidget(self.battery)
+        layout.addWidget(self.plus)
         layout.addWidget(self.settings)
 
         self.clock_timer = QTimer(self)
         self.clock_timer.timeout.connect(self.update_clock)
-        self.clock_timer.start(1000)
+        self.clock_timer.start(30000)
 
         self.update_clock()
         self.place_at_top()
         self.hide()
 
     def update_clock(self):
-        now = datetime.now(IST)
-        self.clock.setText(
-            now.strftime("%I:%M %p  ·  %d %b")
-        )
+        self.clock.setText(format_ist_clock(datetime.now(IST)))
 
     def place_at_top(self):
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + screen.width() - self.width() - 14
-        y = screen.y() + 10
+        geometry = screen.availableGeometry()
+        x = geometry.x() + geometry.width() - self.width() - 14
+        y = geometry.y() + 10
         self.move(x, y)
 
     def show_panel(self):
@@ -822,12 +903,12 @@ class SystemPanel(QWidget):
         ):
             return
 
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + screen.width() - self.width() - 14
-        y = screen.y() + 10
+        geometry = screen.availableGeometry()
+        x = geometry.x() + geometry.width() - self.width() - 14
+        y = geometry.y() + 10
 
         target = QRect(x, y, self.width(), self.height())
         start = QRect(x, y - 14, self.width(), self.height())
@@ -849,12 +930,12 @@ class SystemPanel(QWidget):
         ):
             return
 
-        screen = QApplication.primaryScreen()
+        screen = get_cursor_screen()
         if screen is None:
             return
-        screen = screen.geometry()
-        x = screen.x() + screen.width() - self.width() - 14
-        y = screen.y() - self.height() - 8
+        geometry = screen.availableGeometry()
+        x = geometry.x() + geometry.width() - self.width() - 14
+        y = geometry.y() - self.height() - 8
 
         target = QRect(x, y, self.width(), self.height())
         animate_window(self, target, False)
@@ -865,18 +946,68 @@ class SystemPanel(QWidget):
 
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 35), 1))
-        painter.setBrush(QColor(27, 29, 36, 185))
-        painter.drawRoundedRect(rect, 18, 18)
+        painter.setPen(SURFACE["border"])
+        painter.setBrush(SURFACE["background"])
+        painter.drawRoundedRect(
+            rect,
+            GEOMETRY["radius_major"],
+            GEOMETRY["radius_major"],
+        )
+        painter.setPen(SURFACE["inner_highlight"])
+        painter.drawLine(18, 3, self.width() - 18, 3)
 
         painter.end()
 
     @staticmethod
     def open_settings(uri):
         try:
-            subprocess.Popen(["explorer.exe", uri])
+            os.startfile(uri)
         except OSError as error:
             logger.error("Could not open Windows Settings: %s", error)
+
+    def open_wifi(self):
+        if self.wifi_popup is not None:
+            self.wifi_popup.close()
+        self.wifi_popup = WiFiPopup()
+        self.wifi_popup.place_near(self.wifi, "bottom")
+        self.wifi_popup.show()
+
+    def open_bluetooth(self):
+        if self.bluetooth_popup is not None:
+            self.bluetooth_popup.close()
+        self.bluetooth_popup = BluetoothPopup()
+        self.bluetooth_popup.place_near(self.bluetooth, "bottom")
+        self.bluetooth_popup.show()
+
+    def open_app_manager(self):
+        if self.dock is None:
+            return
+        if self.app_manager is not None:
+            self.app_manager.close()
+        self.app_manager = AppManagerPopup(
+            self.dock.config.get("apps", []),
+            self.save_dock_apps,
+        )
+        self.app_manager.place_near(self.plus, "bottom")
+        self.app_manager.show()
+
+    def save_dock_apps(self, apps):
+        if not apps:
+            return
+        clean = []
+        seen = set()
+        for app in apps:
+            name = app["name"].strip()
+            key = name.casefold()
+            if name and key not in seen:
+                seen.add(key)
+                clean.append(app)
+        self.dock.config = {"version": 1, "apps": clean}
+        try:
+            save_dock_config(clean)
+        except OSError as error:
+            logger.error("Could not save dock configuration: %s", error)
+        self.dock.rebuild_dock()
 
 
 # ---------------------------------------------------------
@@ -891,7 +1022,7 @@ class CursorManager:
 
         self.timer = QTimer(dock)
         self.timer.timeout.connect(self.check_cursor)
-        self.timer.start(100)
+        self.timer.start(150)
 
         self.dock_leave_timer = QTimer(dock)
         self.dock_leave_timer.setSingleShot(True)
@@ -906,24 +1037,24 @@ class CursorManager:
         )
 
     def check_cursor(self):
-        screen = QApplication.primaryScreen()
+        cursor = QCursor.pos()
+        screen = QApplication.screenAt(cursor)
+        if screen is None:
+            screen = QApplication.primaryScreen()
         if screen is None:
             return
-        screen = screen.geometry()
-        cursor = QCursor.pos()
+        geometry = screen.availableGeometry()
 
         bottom_zone = (
-            cursor.y() >= screen.bottom() - 3
-            and screen.left() + screen.width() * 0.30
+            cursor.y() >= geometry.bottom() - 3
+            and geometry.left() + geometry.width() * 0.30
             <= cursor.x()
-            <= screen.left() + screen.width() * 0.70
+            <= geometry.left() + geometry.width() * 0.70
         )
 
         top_zone = (
-            cursor.y() <= screen.top() + 3
-            and cursor.x() >= (
-                screen.left() + screen.width() * 0.65
-            )
+            cursor.y() <= geometry.top() + 3
+            and cursor.x() >= geometry.left() + geometry.width() * 0.65
         )
 
         over_dock = (
@@ -936,7 +1067,10 @@ class CursorManager:
             and self.panel.geometry().contains(cursor)
         )
 
-        if bottom_zone or over_dock:
+        over_popup = INTERACTIVE_WINDOWS.contains(cursor)
+        popup_open = INTERACTIVE_WINDOWS.count() > 0
+
+        if bottom_zone or over_dock or over_popup or popup_open:
             self.dock_leave_timer.stop()
             self.dock.show_dock()
             for button in self.dock.buttons:
@@ -950,7 +1084,7 @@ class CursorManager:
             if not self.dock_leave_timer.isActive():
                 self.dock_leave_timer.start(650)
 
-        if top_zone or over_panel:
+        if top_zone or over_panel or popup_open:
             self.panel_leave_timer.stop()
             self.panel.show_panel()
         elif self.panel.isVisible():
@@ -963,68 +1097,116 @@ class CursorManager:
 # ---------------------------------------------------------
 
 def install_startup_shortcut():
-    try:
-        os.makedirs(STARTUP_FOLDER, exist_ok=True)
+    shortcut_path = startup_shortcut_path()
+    if not shortcut_path:
+        raise RuntimeError("APPDATA is unavailable; cannot configure startup.")
 
-        python_exe = sys.executable
-        pythonw = os.path.join(
-            os.path.dirname(python_exe), "pythonw.exe"
+    os.makedirs(os.path.dirname(shortcut_path), exist_ok=True)
+    python_exe, script_path, working_directory = build_startup_launch()
+
+    def ps_quote(value):
+        return value.replace("'", "''")
+
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$s = $ws.CreateShortcut('{ps_quote(shortcut_path)}'); "
+        f"$s.TargetPath = '{ps_quote(python_exe)}'; "
+        f"$s.Arguments = '\"{ps_quote(script_path)}\"'; "
+        f"$s.WorkingDirectory = '{ps_quote(working_directory)}'; "
+        "$s.WindowStyle = 7; "
+        "$s.Save()"
+    )
+
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-Command", ps_script,
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=10,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            result.stderr.strip() or "PowerShell returned an error."
         )
+    return shortcut_path
 
-        if os.path.exists(pythonw):
-            python_exe = pythonw
 
-        script_path = os.path.abspath(__file__)
-        shortcut_path = os.path.join(
-            STARTUP_FOLDER, "L-Dock.lnk"
-        )
-
-        def ps_quote(value):
-            return value.replace("'", "''")
-
-        ps_script = (
-            "$ws = New-Object -ComObject WScript.Shell; "
-            f"$s = $ws.CreateShortcut('{ps_quote(shortcut_path)}'); "
-            f"$s.TargetPath = '{ps_quote(python_exe)}'; "
-            f"$s.Arguments = '\"{ps_quote(script_path)}\"'; "
-            f"$s.WorkingDirectory = '{ps_quote(os.path.dirname(script_path))}'; "
-            "$s.Save()"
-        )
-
-        result = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy", "Bypass",
-                "-Command", ps_script
-            ],
-            capture_output=True,
-            text=True,
-            creationflags=getattr(
-                subprocess, "CREATE_NO_WINDOW", 0
-            ),
-            timeout=10
-        )
-
-        if result.returncode != 0:
-            logger.warning(
-                "Startup shortcut could not be created: %s",
-                result.stderr.strip() or "PowerShell returned an error."
-            )
-    except (OSError, subprocess.SubprocessError) as error:
-        logger.warning("Startup shortcut could not be created: %s", error)
+def remove_startup_shortcut():
+    shortcut_path = startup_shortcut_path()
+    if shortcut_path and os.path.isfile(shortcut_path):
+        os.remove(shortcut_path)
+        return True
+    return False
 
 
 # ---------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description="L-Dock Windows desktop dock")
+    startup_group = parser.add_mutually_exclusive_group()
+    startup_group.add_argument(
+        "--startup-enable",
+        action="store_true",
+        help="Create the L-Dock startup shortcut and exit.",
+    )
+    startup_group.add_argument(
+        "--startup-disable",
+        action="store_true",
+        help="Remove the L-Dock startup shortcut and exit.",
+    )
+    startup_group.add_argument(
+        "--startup-status",
+        action="store_true",
+        help="Report whether the L-Dock startup shortcut exists and exit.",
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    if args.startup_status:
+        shortcut_path = startup_shortcut_path()
+        enabled = bool(shortcut_path and os.path.isfile(shortcut_path))
+        print(f"L-Dock startup: {'enabled' if enabled else 'disabled'}")
+        if shortcut_path:
+            print(shortcut_path)
+        return 0
+
+    if args.startup_enable:
+        try:
+            print(f"Startup enabled: {install_startup_shortcut()}")
+            return 0
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            print(f"L-Dock startup could not be enabled: {error}", file=sys.stderr)
+            return 1
+
+    if args.startup_disable:
+        try:
+            if remove_startup_shortcut():
+                print("Startup disabled.")
+            else:
+                print("Startup was already disabled.")
+            return 0
+        except OSError as error:
+            print(f"L-Dock startup could not be disabled: {error}", file=sys.stderr)
+            return 1
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
     dock = Dock()
-    panel = SystemPanel()
+    panel = SystemPanel(dock)
 
     cursor_manager = CursorManager(dock, panel)
 
@@ -1033,10 +1215,8 @@ def main():
     app.panel = panel
     app.cursor_manager = cursor_manager
 
-    install_startup_shortcut()
-
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
